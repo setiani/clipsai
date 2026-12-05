@@ -10,8 +10,45 @@ from .resizer import Resizer
 from .vid_proc import detect_scenes
 
 # local package imports
-from clipsai.diarize.pyannote import PyannoteDiarizer
 from clipsai.media.audiovideo_file import AudioVideoFile
+
+ROI_STRATEGIES = ("face", "motion")
+
+
+def _motion_segments(
+    scene_changes: list[float],
+    duration: float,
+    min_segment_duration: float,
+) -> list[dict]:
+    """Build speaker-less segments from scene changes (motion strategy).
+
+    No scene changes -> one segment covering the whole video. Scenes shorter
+    than ``min_segment_duration`` are merged into a neighbour so motion
+    sampling always has a usable window.
+    """
+    boundaries = [0.0]
+    for change in scene_changes:
+        change = float(change)
+        if 0.0 < change < duration:
+            boundaries.append(change)
+    boundaries.append(float(duration))
+
+    merged: list[list[float]] = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        if end <= start:
+            continue
+        if merged and (end - start) < min_segment_duration:
+            merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    if len(merged) > 1 and (merged[0][1] - merged[0][0]) < min_segment_duration:
+        merged[1][0] = merged[0][0]
+        merged.pop(0)
+
+    return [
+        {"speakers": [], "start_time": start, "end_time": end}
+        for start, end in merged
+    ]
 
 
 def resize(
@@ -28,6 +65,7 @@ def resize(
     scene_merge_threshold: float = 0.25,
     time_precision: int = 6,
     device: str = None,
+    roi_strategy: str = "face",
 ) -> Crops:
     """
     Resizes a video to a specified aspect ratio, with default being 9:16. It involves
@@ -63,32 +101,56 @@ def resize(
     device: str
         PyTorch device to perform computations on. Ex: 'cpu', 'cuda'. Default is None
         (auto detects the correct device)
+    roi_strategy: str
+        ``face`` (default, original behaviour) uses pyannote diarization +
+        MTCNN face detection. ``motion`` skips both: segments come from scene
+        changes and the ROI follows frame motion (gameplay). ``pyannote_auth_token``
+        is ignored for ``motion``.
 
     Returns
     -------
     Crops
         An object containing information about the resized video
     """
+    if roi_strategy not in ROI_STRATEGIES:
+        raise ValueError(
+            "roi_strategy must be one of {}, got {!r}".format(ROI_STRATEGIES, roi_strategy)
+        )
+
     media = AudioVideoFile(video_file_path)
-    media.assert_has_audio_stream()
+    if roi_strategy == "face":
+        # Same assertion order as the original face flow (audio, then video).
+        media.assert_has_audio_stream()
     media.assert_has_video_stream()
 
-    logging.debug("DIARIZING VIDEO ({})".format(media.get_filename()))
-    diarizer = PyannoteDiarizer(auth_token=pyannote_auth_token, device=device)
-    diarized_segments = diarizer.diarize(media, min_segment_duration, time_precision)
+    if roi_strategy == "face":
+        logging.debug("DIARIZING VIDEO ({})".format(media.get_filename()))
+        # Lazy import: the motion path must not load pyannote at all.
+        from clipsai.diarize.pyannote import PyannoteDiarizer
+
+        diarizer = PyannoteDiarizer(auth_token=pyannote_auth_token, device=device)
+        speaker_segments = diarizer.diarize(media, min_segment_duration, time_precision)
+    else:
+        speaker_segments = None
 
     logging.debug("DETECTING SCENES IN VIDEO ({})".format(media.get_filename()))
     scene_changes = detect_scenes(media, min_scene_duration)
+
+    if roi_strategy == "motion":
+        speaker_segments = _motion_segments(
+            scene_changes, media.get_duration(), min_segment_duration
+        )
 
     logging.debug("RESIZING VIDEO) ({})".format(media.get_filename()))
     resizer = Resizer(
         face_detect_margin=face_detect_margin,
         face_detect_post_process=face_detect_post_process,
         device=device,
+        roi_strategy=roi_strategy,
     )
     crops = resizer.resize(
         video_file=media,
-        speaker_segments=diarized_segments,
+        speaker_segments=speaker_segments,
         scene_changes=scene_changes,
         aspect_ratio=aspect_ratio,
         samples_per_segment=samples_per_segment,
