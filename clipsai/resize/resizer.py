@@ -12,6 +12,7 @@ import logging
 from .crops import Crops
 from .exceptions import ResizerError
 from .img_proc import calc_img_bytes
+from .motion import aggregate_segment_x, motion_window, smooth_segments
 from .rect import Rect
 from .segment import Segment
 from .vid_proc import extract_frames
@@ -25,10 +26,11 @@ from clipsai.utils.conversions import bytes_to_gibibytes
 # 3rd party imports
 import cv2
 from facenet_pytorch import MTCNN
-import mediapipe as mp
 import numpy as np
 from sklearn.cluster import KMeans
 import torch
+
+ROI_STRATEGIES = ("face", "motion")
 
 
 class Resizer:
@@ -42,6 +44,7 @@ class Resizer:
         face_detect_margin: int = 20,
         face_detect_post_process: bool = False,
         device: str = None,
+        roi_strategy: str = "face",
     ) -> None:
         """
         Initializes the Resizer with specific configurations for face
@@ -61,19 +64,36 @@ class Resizer:
         device: str, optional
             PyTorch device to perform computations on. Ex: 'cpu', 'cuda'. Default is
             None (auto detects the correct device)
+        roi_strategy: str, optional
+            ``face`` (default) keeps the original MTCNN + MediaPipe ROI. ``motion``
+            skips both models entirely and follows frame motion (gameplay).
         """
-        if device is None:
-            device = pytorch.get_compute_device()
-        pytorch.assert_compute_device_available(device)
-        logging.debug("FaceNet using device: {}".format(device))
+        if roi_strategy not in ROI_STRATEGIES:
+            raise ValueError(
+                "roi_strategy must be one of {}, got {!r}".format(
+                    ROI_STRATEGIES, roi_strategy
+                )
+            )
+        self._roi_strategy = roi_strategy
+        # Face models are created ONLY for the face strategy (fork change:
+        # mediapipe is imported lazily so the motion path never loads it).
+        self._face_detector = None
+        self._face_mesher = None
+        if roi_strategy == "face":
+            if device is None:
+                device = pytorch.get_compute_device()
+            pytorch.assert_compute_device_available(device)
+            logging.debug("FaceNet using device: {}".format(device))
 
-        self._face_detector = MTCNN(
-            margin=face_detect_margin,
-            post_process=face_detect_post_process,
-            device=device,
-        )
-        # media pipe automatically uses gpu if available
-        self._face_mesher = mp.solutions.face_mesh.FaceMesh()
+            self._face_detector = MTCNN(
+                margin=face_detect_margin,
+                post_process=face_detect_post_process,
+                device=device,
+            )
+            # media pipe automatically uses gpu if available
+            import mediapipe as mp
+
+            self._face_mesher = mp.solutions.face_mesh.FaceMesh()
         self._media_editor = MediaEditor()
 
     def resize(
@@ -135,33 +155,49 @@ class Resizer:
             resize_aspect_ratio=aspect_ratio,
         )
 
-        logging.debug(
-            "Merging {} speaker segments with {} scene changes.".format(
-                len(speaker_segments), len(scene_changes)
+        if self._roi_strategy == "motion":
+            # Motion strategy: segments already come from scene changes; no
+            # face detection, no mouth movement analysis.
+            logging.debug(
+                "Determining the motion region of interest for {} segments.".format(
+                    len(speaker_segments)
+                )
             )
-        )
-        segments = self._merge_scene_change_and_speaker_segments(
-            speaker_segments, scene_changes, scene_merge_threshold
-        )
-        logging.debug("Video has {} distinct segments.".format(len(segments)))
+            segments = self._add_motion_x_y_coords_to_each_segment(
+                speaker_segments,
+                video_file,
+                resize_width,
+                resize_height,
+                samples_per_segment,
+            )
+        else:
+            logging.debug(
+                "Merging {} speaker segments with {} scene changes.".format(
+                    len(speaker_segments), len(scene_changes)
+                )
+            )
+            segments = self._merge_scene_change_and_speaker_segments(
+                speaker_segments, scene_changes, scene_merge_threshold
+            )
+            logging.debug("Video has {} distinct segments.".format(len(segments)))
 
-        logging.debug("Determining the first second with a face for each segment.")
-        segments = self._find_first_sec_with_face_for_each_segment(
-            segments, video_file, face_detect_width, n_face_detect_batches
-        )
+            logging.debug("Determining the first second with a face for each segment.")
+            segments = self._find_first_sec_with_face_for_each_segment(
+                segments, video_file, face_detect_width, n_face_detect_batches
+            )
 
-        logging.debug(
-            "Determining the region of interest for {} segments.".format(len(segments))
-        )
-        segments = self._add_x_y_coords_to_each_segment(
-            segments,
-            video_file,
-            resize_width,
-            resize_height,
-            samples_per_segment,
-            face_detect_width,
-            n_face_detect_batches,
-        )
+            logging.debug(
+                "Determining the region of interest for {} segments.".format(len(segments))
+            )
+            segments = self._add_x_y_coords_to_each_segment(
+                segments,
+                video_file,
+                resize_width,
+                resize_height,
+                samples_per_segment,
+                face_detect_width,
+                n_face_detect_batches,
+            )
 
         logging.debug("Merging identical segments together.")
         unmerge_segments_length = len(segments)
@@ -566,6 +602,79 @@ class Resizer:
 
         logging.debug("Detected faces in {} frames.".format(len(face_detections)))
         return face_detections
+
+    def _add_motion_x_y_coords_to_each_segment(
+        self,
+        segments: list[dict],
+        video_file: VideoFile,
+        resize_width: int,
+        resize_height: int,
+        samples_per_segment: int,
+    ) -> list[dict]:
+        """
+        Add x and y crop coordinates by following frame motion (fork change).
+
+        Each segment is sampled at evenly spaced positions (linspace, never
+        random). Consecutive grayscale frames feed :func:`motion.motion_window`;
+        the median x is aggregated, converted through ``_calc_crop`` (so y is
+        centered for portrait sources and 0 for landscape), and finally
+        smoothed across segments so the crop cannot jump.
+
+        Parameters
+        ----------
+        segments: list[dict]
+            Scene segments with ``start_time``/``end_time`` (``speakers`` []).
+        video_file: VideoFile
+            The video file to analyze.
+        resize_width: int
+            Crop width in source pixels.
+        resize_height: int
+            Crop height in source pixels.
+        samples_per_segment: int
+            Number of evenly spaced samples per segment.
+
+        Returns
+        -------
+        list[dict]
+            The same segments with ``x`` and ``y`` crop coordinates added.
+        """
+        original_width = video_file.get_width_pixels()
+        original_height = video_file.get_height_pixels()
+        sample_count = max(2, int(samples_per_segment))
+
+        for segment in segments:
+            start_time = float(segment["start_time"])
+            end_time = float(segment["end_time"])
+            last_sec = max(start_time, end_time - 1e-3)
+            sample_secs = np.linspace(start_time, last_sec, sample_count).tolist()
+            frames = extract_frames(video_file, sample_secs, grayscale=True)
+
+            sample_xs = []
+            previous = None
+            for frame in frames:
+                if previous is not None:
+                    sample_xs.append(
+                        motion_window(previous, frame, resize_width, resize_height).x
+                    )
+                previous = frame
+
+            roi = Rect(
+                x=aggregate_segment_x(sample_xs, original_width, resize_width),
+                y=0,
+                width=min(resize_width, original_width),
+                height=original_height,
+            )
+            crop = self._calc_crop(roi, resize_width, resize_height)
+            segment["x"] = int(crop.x)
+            segment["y"] = int(crop.y)
+
+        smoothed = smooth_segments(
+            [segment["x"] for segment in segments],
+            span=max(0, original_width - resize_width),
+        )
+        for segment, x in zip(segments, smoothed):
+            segment["x"] = int(x)
+        return segments
 
     def _add_x_y_coords_to_each_segment(
         self,
