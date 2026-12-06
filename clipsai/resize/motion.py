@@ -49,8 +49,17 @@ def _downscale(gray: np.ndarray, work_width: int) -> tuple[np.ndarray, float]:
 
 
 def _block_energy(diff: np.ndarray, block: int = BLOCK_SIZE) -> np.ndarray:
-    """Sum absolute difference per ``block``x``block`` cell (deterministic grid)."""
+    """Sum absolute difference per ``block``x``block`` cell (deterministic grid).
+
+    Frames smaller than one block (after downscaling) are zero-padded so the
+    grid always has at least one full cell instead of failing to reshape.
+    """
     height, width = diff.shape
+    if height < block or width < block:
+        padded = np.zeros((max(height, block), max(width, block)), dtype=diff.dtype)
+        padded[:height, :width] = diff
+        diff = padded
+        height, width = diff.shape
     rows = max(1, height // block)
     cols = max(1, width // block)
     trimmed = diff[: rows * block, : cols * block]
@@ -95,7 +104,7 @@ def motion_window(
 
     prev_scaled, scale = _downscale(prev, work_width)
     cur_scaled, _ = _downscale(cur, work_width)
-    _, scaled_width = prev_scaled.shape
+    scaled_height, scaled_width = prev_scaled.shape
 
     energy = _block_energy(np.abs(cur_scaled - prev_scaled))
     energy = np.clip(energy - np.median(energy), 0.0, None)
@@ -104,9 +113,18 @@ def motion_window(
         energy.shape[1] // 2,
         max(0, int(round(edge_margin_frac * scaled_width / BLOCK_SIZE))),
     )
+    # Vertical margin too: HUD bars and facecams also sit at the top/bottom
+    # edge and would otherwise leak into the column sums.
+    margin_rows = min(
+        energy.shape[0] // 2,
+        max(0, int(round(edge_margin_frac * scaled_height / BLOCK_SIZE))),
+    )
     if margin_cols:
         energy[:, :margin_cols] = 0.0
         energy[:, energy.shape[1] - margin_cols :] = 0.0
+    if margin_rows:
+        energy[:margin_rows, :] = 0.0
+        energy[energy.shape[0] - margin_rows :, :] = 0.0
 
     scaled_crop_w = min(scaled_width, max(1, int(round(crop_width * scale))))
     window_cols = min(energy.shape[1], max(1, int(round(scaled_crop_w / BLOCK_SIZE))))
@@ -116,9 +134,15 @@ def motion_window(
         x_scaled = (scaled_width - scaled_crop_w) // 2
         return _scaled_x_to_rect(x_scaled, scale, width, height, crop_width, crop_height)
 
-    max_start_index = max(0, len(column_energy) - window_cols)
-    min_start_index = min(margin_cols, max_start_index)
-    max_start_index = max(min_start_index, max_start_index - margin_cols)
+    frame_max_start = max(0, len(column_energy) - window_cols)
+    if 2 * margin_cols > frame_max_start:
+        # Margins overlap (large edge_margin_frac on a narrow frame): no start
+        # can respect both sides. Keep the window centred instead of pinning
+        # it to the left margin, which would bias the crop to the right.
+        min_start_index = max_start_index = frame_max_start // 2
+    else:
+        min_start_index = margin_cols
+        max_start_index = frame_max_start - margin_cols
 
     if tracking:
         x_scaled = _dominant_motion_x(
@@ -158,8 +182,9 @@ def _dominant_motion_x(
     """Crop x centred on the best connected motion component.
 
     Components are scored by energy minus the same center-distance penalty as
-    the window search, so ``VIAP_MOTION_CENTER_PENALTY`` also applies to
-    tracking instead of always following the strongest (often edge) motion.
+    the window search (``center_penalty * best_total * distance``), so
+    ``VIAP_MOTION_CENTER_PENALTY`` also applies to tracking instead of always
+    following the strongest (often edge) motion.
     """
     positive = energy[energy > 0]
     if positive.size == 0:
@@ -168,14 +193,17 @@ def _dominant_motion_x(
     mask = (energy >= threshold).astype(np.uint8)
     count, labels, _, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
+    totals = {label: float(energy[labels == label].sum()) for label in range(1, count)}
+    if not totals:
+        return max(0, (scaled_width - scaled_crop_w) // 2)
+    best_total = max(totals.values())
     best_label = 0
     best_score = float("-inf")
     half_width = max(1.0, scaled_width / 2)
-    for label in range(1, count):
-        total = float(energy[labels == label].sum())
+    for label, total in totals.items():
         centroid_x = float(centroids[label][0]) * BLOCK_SIZE + BLOCK_SIZE / 2
         distance = abs(centroid_x - scaled_width / 2) / half_width
-        score = total - center_penalty * total * distance
+        score = total - center_penalty * best_total * distance
         if score > best_score:
             best_score = score
             best_label = label
