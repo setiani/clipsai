@@ -19,12 +19,14 @@ def _motion_segments(
     scene_changes: list[float],
     duration: float,
     min_segment_duration: float,
+    window_sec: float = 0.0,
 ) -> list[dict]:
     """Build speaker-less segments from scene changes (motion strategy).
 
     No scene changes -> one segment covering the whole video. Scenes shorter
     than ``min_segment_duration`` are merged into a neighbour so motion
-    sampling always has a usable window.
+    sampling always has a usable window. ``window_sec`` > 0 further splits
+    each scene into fixed windows so the crop can move inside one scene.
     """
     boundaries = [0.0]
     for change in scene_changes:
@@ -45,10 +47,23 @@ def _motion_segments(
         merged[1][0] = merged[0][0]
         merged.pop(0)
 
-    return [
-        {"speakers": [], "start_time": start, "end_time": end}
-        for start, end in merged
-    ]
+    if window_sec <= 0:
+        return [
+            {"speakers": [], "start_time": start, "end_time": end}
+            for start, end in merged
+        ]
+
+    windows: list[dict] = []
+    for start, end in merged:
+        cursor = start
+        while cursor < end:
+            window_end = min(end, cursor + window_sec)
+            # Avoid a tiny tail window; extend it to the scene end.
+            if end - window_end < min_segment_duration:
+                window_end = end
+            windows.append({"speakers": [], "start_time": cursor, "end_time": window_end})
+            cursor = window_end
+    return windows
 
 
 def resize(
@@ -66,6 +81,10 @@ def resize(
     time_precision: int = 6,
     device: str = None,
     roi_strategy: str = "face",
+    motion_center_penalty: float = 0.25,
+    motion_edge_margin_frac: float = 0.0,
+    motion_window_sec: float = 0.0,
+    motion_tracking: bool = False,
 ) -> Crops:
     """
     Resizes a video to a specified aspect ratio, with default being 9:16. It involves
@@ -106,6 +125,15 @@ def resize(
         MTCNN face detection. ``motion`` skips both: segments come from scene
         changes and the ROI follows frame motion (gameplay). ``pyannote_auth_token``
         is ignored for ``motion``.
+    motion_center_penalty: float
+        Penalty for windows far from the frame center (motion only).
+    motion_edge_margin_frac: float
+        Fraction of each frame edge ignored by motion (HUD/facecam/borders).
+    motion_window_sec: float
+        Split each scene into fixed windows of this duration (0 = scene only).
+    motion_tracking: bool
+        Follow the dominant connected motion component instead of the
+        maximum-energy window.
 
     Returns
     -------
@@ -138,7 +166,10 @@ def resize(
 
     if roi_strategy == "motion":
         speaker_segments = _motion_segments(
-            scene_changes, media.get_duration(), min_segment_duration
+            scene_changes,
+            media.get_duration(),
+            min_segment_duration,
+            window_sec=motion_window_sec,
         )
 
     logging.debug("RESIZING VIDEO) ({})".format(media.get_filename()))
@@ -147,6 +178,9 @@ def resize(
         face_detect_post_process=face_detect_post_process,
         device=device,
         roi_strategy=roi_strategy,
+        motion_center_penalty=motion_center_penalty,
+        motion_edge_margin_frac=motion_edge_margin_frac,
+        motion_tracking=motion_tracking,
     )
     crops = resizer.resize(
         video_file=media,

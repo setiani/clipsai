@@ -45,6 +45,9 @@ class Resizer:
         face_detect_post_process: bool = False,
         device: str = None,
         roi_strategy: str = "face",
+        motion_center_penalty: float = 0.25,
+        motion_edge_margin_frac: float = 0.0,
+        motion_tracking: bool = False,
     ) -> None:
         """
         Initializes the Resizer with specific configurations for face
@@ -67,6 +70,12 @@ class Resizer:
         roi_strategy: str, optional
             ``face`` (default) keeps the original MTCNN + MediaPipe ROI. ``motion``
             skips both models entirely and follows frame motion (gameplay).
+        motion_center_penalty: float
+            Center-distance penalty for the motion window search.
+        motion_edge_margin_frac: float
+            Fraction of each frame edge ignored by motion.
+        motion_tracking: bool
+            Follow the dominant connected motion component.
         """
         if roi_strategy not in ROI_STRATEGIES:
             raise ValueError(
@@ -75,6 +84,11 @@ class Resizer:
                 )
             )
         self._roi_strategy = roi_strategy
+        self._motion_center_penalty = max(0.0, float(motion_center_penalty))
+        self._motion_edge_margin_frac = min(
+            0.45, max(0.0, float(motion_edge_margin_frac))
+        )
+        self._motion_tracking = bool(motion_tracking)
         # Face models are created ONLY for the face strategy (fork change:
         # mediapipe is imported lazily so the motion path never loads it).
         self._face_detector = None
@@ -641,11 +655,17 @@ class Resizer:
         original_width = video_file.get_width_pixels()
         original_height = video_file.get_height_pixels()
         sample_count = max(2, int(samples_per_segment))
+        # Container duration can be later than the last decodable frame PTS.
+        # Sampling at end_time - epsilon therefore asserts inside extract_frames;
+        # keep the final sample safely before the segment end instead.
+        frame_rate = max(float(video_file.get_frame_rate() or 0.0), 1.0)
 
         for segment in segments:
             start_time = float(segment["start_time"])
             end_time = float(segment["end_time"])
-            last_sec = max(start_time, end_time - 1e-3)
+            span = max(0.0, end_time - start_time)
+            margin = min(max(0.1, 2.0 / frame_rate), span / 2)
+            last_sec = max(start_time, end_time - margin)
             sample_secs = np.linspace(start_time, last_sec, sample_count).tolist()
             frames = extract_frames(video_file, sample_secs, grayscale=True)
 
@@ -654,7 +674,15 @@ class Resizer:
             for frame in frames:
                 if previous is not None:
                     sample_xs.append(
-                        motion_window(previous, frame, resize_width, resize_height).x
+                        motion_window(
+                            previous,
+                            frame,
+                            resize_width,
+                            resize_height,
+                            center_penalty=self._motion_center_penalty,
+                            edge_margin_frac=self._motion_edge_margin_frac,
+                            tracking=self._motion_tracking,
+                        ).x
                     )
                 previous = frame
 
