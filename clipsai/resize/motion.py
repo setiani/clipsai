@@ -64,6 +64,8 @@ def motion_window(
     crop_height: int,
     work_width: int = DEFAULT_WORK_WIDTH,
     center_penalty: float = DEFAULT_CENTER_PENALTY,
+    edge_margin_frac: float = 0.0,
+    tracking: bool = False,
 ) -> Rect:
     """Return the crop-sized ROI that follows motion between two frames.
 
@@ -72,10 +74,12 @@ def motion_window(
     2. absolute difference, summed per 16x16 block;
     3. subtract the per-frame median block energy (suppresses a global camera
        pan, which lights up every block equally);
-    4. slide a crop-wide window over the block columns and maximise the window
-       energy minus ``center_penalty`` scaled by the window's distance from the
-       frame center (ties: smallest x);
-    5. no motion at all -> the centered window.
+    4. ignore blocks inside ``edge_margin_frac`` of each frame edge (HUD,
+       facecam, borders);
+    5. either slide a crop-wide window maximising energy minus the center
+       penalty, or (``tracking``) center the crop on the dominant connected
+       motion component;
+    6. no motion at all -> the centered window.
 
     The returned :class:`Rect` is in ORIGINAL frame coordinates, with full
     frame height, so ``Resizer._calc_crop`` derives the correct y (centered for
@@ -91,10 +95,18 @@ def motion_window(
 
     prev_scaled, scale = _downscale(prev, work_width)
     cur_scaled, _ = _downscale(cur, work_width)
-    scaled_height, scaled_width = prev_scaled.shape
+    _, scaled_width = prev_scaled.shape
 
     energy = _block_energy(np.abs(cur_scaled - prev_scaled))
     energy = np.clip(energy - np.median(energy), 0.0, None)
+
+    margin_cols = min(
+        energy.shape[1] // 2,
+        max(0, int(round(edge_margin_frac * scaled_width / BLOCK_SIZE))),
+    )
+    if margin_cols:
+        energy[:, :margin_cols] = 0.0
+        energy[:, energy.shape[1] - margin_cols :] = 0.0
 
     scaled_crop_w = min(scaled_width, max(1, int(round(crop_width * scale))))
     window_cols = min(energy.shape[1], max(1, int(round(scaled_crop_w / BLOCK_SIZE))))
@@ -104,14 +116,28 @@ def motion_window(
         x_scaled = (scaled_width - scaled_crop_w) // 2
         return _scaled_x_to_rect(x_scaled, scale, width, height, crop_width, crop_height)
 
-    candidates = range(0, max(1, len(column_energy) - window_cols + 1))
+    max_start_index = max(0, len(column_energy) - window_cols)
+    min_start_index = min(margin_cols, max_start_index)
+    max_start_index = max(min_start_index, max_start_index - margin_cols)
+
+    if tracking:
+        x_scaled = _dominant_motion_x(
+            energy, scaled_crop_w, scaled_width, center_penalty
+        )
+        x_scaled = min(
+            max(x_scaled, min_start_index * BLOCK_SIZE),
+            max_start_index * BLOCK_SIZE,
+        )
+        return _scaled_x_to_rect(x_scaled, scale, width, height, crop_width, crop_height)
+
+    candidates = range(min_start_index, max_start_index + 1)
     totals = [float(column_energy[i : i + window_cols].sum()) for i in candidates]
     best_total = max(totals) if totals else 0.0
     half_width = max(1.0, scaled_width / 2)
 
-    best_x = 0
+    best_x = min_start_index * BLOCK_SIZE
     best_score = float("-inf")
-    for index, total in enumerate(totals):
+    for index, total in zip(candidates, totals, strict=False):
         x_scaled = index * BLOCK_SIZE
         center = x_scaled + scaled_crop_w / 2
         distance = abs(center - scaled_width / 2) / half_width  # 0 (center) .. 1
@@ -121,6 +147,44 @@ def motion_window(
             best_x = x_scaled
 
     return _scaled_x_to_rect(best_x, scale, width, height, crop_width, crop_height)
+
+
+def _dominant_motion_x(
+    energy: np.ndarray,
+    scaled_crop_w: int,
+    scaled_width: int,
+    center_penalty: float,
+) -> int:
+    """Crop x centred on the best connected motion component.
+
+    Components are scored by energy minus the same center-distance penalty as
+    the window search, so ``VIAP_MOTION_CENTER_PENALTY`` also applies to
+    tracking instead of always following the strongest (often edge) motion.
+    """
+    positive = energy[energy > 0]
+    if positive.size == 0:
+        return max(0, (scaled_width - scaled_crop_w) // 2)
+    threshold = max(float(np.percentile(positive, 60)), float(energy.max()) * 0.25)
+    mask = (energy >= threshold).astype(np.uint8)
+    count, labels, _, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    best_label = 0
+    best_score = float("-inf")
+    half_width = max(1.0, scaled_width / 2)
+    for label in range(1, count):
+        total = float(energy[labels == label].sum())
+        centroid_x = float(centroids[label][0]) * BLOCK_SIZE + BLOCK_SIZE / 2
+        distance = abs(centroid_x - scaled_width / 2) / half_width
+        score = total - center_penalty * total * distance
+        if score > best_score:
+            best_score = score
+            best_label = label
+
+    if best_label == 0:
+        return max(0, (scaled_width - scaled_crop_w) // 2)
+    centroid_x = float(centroids[best_label][0]) * BLOCK_SIZE + BLOCK_SIZE / 2
+    x = int(round(centroid_x - scaled_crop_w / 2))
+    return min(max(0, x), max(0, scaled_width - scaled_crop_w))
 
 
 def _scaled_x_to_rect(
